@@ -1,0 +1,89 @@
+name: Deploy
+
+# Optional: copy the project to your own host over SSH and restart the container there.
+# Secrets: DEPLOY_SSH_KEY (private key), DEPLOY_HOST, DEPLOY_USER, optionally DEPLOY_PORT (22)
+# and DEPLOY_DIR (~/minecraft-discord-panel), plus every variable of .env.example that you need
+# as a secret with the same name. Runs on a push to main and by hand.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+          PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          for v in SSH_KEY HOST USER; do test -n "${!v}" || { echo "::error::DEPLOY_$v is not set"; exit 1; }; done
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          {
+            echo "Host target"
+            echo "  HostName $HOST"
+            echo "  Port ${PORT:-22}"
+            echo "  User $USER"
+            echo "  IdentityFile ~/.ssh/id_deploy"
+            echo "  IdentitiesOnly yes"
+            echo "  BatchMode yes"
+            echo "  StrictHostKeyChecking accept-new"
+            echo "  ConnectTimeout 20"
+          } > ~/.ssh/config
+
+      - name: Copy project
+        env:
+          DIR: ${{ secrets.DEPLOY_DIR || '~/minecraft-discord-panel' }}
+        run: |
+          ssh target "mkdir -p $DIR"
+          rsync -a --delete -e ssh --exclude '.git' --exclude '.github' --exclude 'tests' \
+            --exclude '.env' --exclude '__pycache__' ./ "target:$DIR/"
+
+      - name: Write .env
+        env:
+          DIR: ${{ secrets.DEPLOY_DIR || '~/minecraft-discord-panel' }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          LINKGATE_URL: ${{ secrets.LINKGATE_URL }}
+          LINKGATE_CONSOLE_SECRET: ${{ secrets.LINKGATE_CONSOLE_SECRET }}
+          SFTP_HOST: ${{ secrets.SFTP_HOST }}
+          SFTP_PORT: ${{ secrets.SFTP_PORT }}
+          SFTP_USER: ${{ secrets.SFTP_USER }}
+          SFTP_PASSWORD: ${{ secrets.SFTP_PASSWORD }}
+          SERVER_NAME: ${{ vars.SERVER_NAME }}
+          PANEL_CATEGORY: ${{ vars.PANEL_CATEGORY }}
+          GAME_HOST: ${{ vars.GAME_HOST }}
+          GAME_PORT: ${{ vars.GAME_PORT }}
+          GAME_DIRECT: ${{ vars.GAME_DIRECT }}
+          CONSOLE_BATCH: ${{ vars.CONSOLE_BATCH }}
+          CONSOLE_FLUSH_SEC: ${{ vars.CONSOLE_FLUSH_SEC }}
+          CONSOLE_STYLE: ${{ vars.CONSOLE_STYLE }}
+          TZ_OFFSET_HOURS: ${{ vars.TZ_OFFSET_HOURS }}
+        run: |
+          for v in DISCORD_BOT_TOKEN DISCORD_GUILD_ID LINKGATE_URL LINKGATE_CONSOLE_SECRET SFTP_HOST SFTP_USER SFTP_PASSWORD; do
+            test -n "${!v}" || { echo "::error::secret $v is not set"; exit 1; }
+          done
+          for v in DISCORD_BOT_TOKEN DISCORD_GUILD_ID ADMIN_IDS LINKGATE_URL LINKGATE_CONSOLE_SECRET \
+                   SFTP_HOST SFTP_PORT SFTP_USER SFTP_PASSWORD SERVER_NAME PANEL_CATEGORY GAME_HOST GAME_PORT \
+                   GAME_DIRECT CONSOLE_BATCH CONSOLE_FLUSH_SEC CONSOLE_STYLE TZ_OFFSET_HOURS; do
+            echo "$v=${!v}"
+          done | ssh target "umask 077; cat > $DIR/.env"
+
+      - name: Build and start
+        env:
+          DIR: ${{ secrets.DEPLOY_DIR || '~/minecraft-discord-panel' }}
+        run: ssh target "cd $DIR && docker compose up -d --build && docker compose ps"
